@@ -72,34 +72,50 @@ class PortPool:
         Linux still fail with EADDRINUSE while any listener is alive, but
         succeed as soon as the old listener closes — ignoring unrelated
         TIME_WAIT sockets left by health-check connections.
+
+        The probe loop runs *without* :attr:`_lock`: a release that is
+        waiting out a temporarily un-bindable port must not block
+        ``acquire``/``release`` of the other ports. The lock is only taken
+        for the final commit of the new holder into ``_holders``/``_free``.
         """
         async with self._lock:
             if port in self._holders:
                 return
-            deadline = asyncio.get_running_loop().time() + self._rebind_timeout
-            attempt = 0
-            while True:
-                attempt += 1
-                try:
-                    sock = self._open_holder(port)
-                except OSError as exc:
-                    if exc.errno not in (errno.EADDRINUSE, errno.EACCES):
-                        raise
-                    if asyncio.get_running_loop().time() >= deadline:
-                        raise PortRebindError(
-                            f"port {port} still not re-bindable after "
-                            f"{self._rebind_timeout:.1f}s ({attempt} probes)"
-                        ) from exc
-                    await asyncio.sleep(0.05)
-                else:
-                    self._holders[port] = sock
-                    self._free.append(port)
-                    print(
-                        f"[pool] port {port} re-bound and returned "
-                        f"after {attempt} probe(s)",
-                        flush=True,
-                    )
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._rebind_timeout
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                sock = self._open_holder(port)
+            except OSError as exc:
+                if exc.errno not in (errno.EADDRINUSE, errno.EACCES):
+                    raise
+                if loop.time() >= deadline:
+                    raise PortRebindError(
+                        f"port {port} still not re-bindable after "
+                        f"{self._rebind_timeout:.1f}s ({attempt} probes)"
+                    ) from exc
+                await asyncio.sleep(0.05)
+                continue
+
+            # The bind succeeded. Commit atomically; if a concurrent rebinder
+            # already re-held this port, drop our socket instead of leaking
+            # a second holder (Linux would normally have rejected the second
+            # listening bind, this is just the race-safe commit).
+            async with self._lock:
+                if port in self._holders:
+                    await _close_in_thread(sock)
                     return
+                self._holders[port] = sock
+                self._free.append(port)
+            print(
+                f"[pool] port {port} re-bound and returned "
+                f"after {attempt} probe(s)",
+                flush=True,
+            )
+            return
 
     # ---------------------------------------------------------------- helpers
     def _open_holder(self, port: int) -> socket.socket:

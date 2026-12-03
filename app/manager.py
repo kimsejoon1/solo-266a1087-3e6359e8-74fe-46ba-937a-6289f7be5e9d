@@ -84,6 +84,10 @@ class Job:
     exit_task: Optional[asyncio.Task[None]] = None
     changed: asyncio.Event = field(default_factory=asyncio.Event)
     stderr_tail: list[str] = field(default_factory=list)
+    # Diagnostics for the most recent release attempt (None while the job is
+    # not in a failed-release state). The job stays RELEASING after a rebind
+    # timeout so a later release call can retry the same flow.
+    release_error: Optional[str] = None
 
     def public(self) -> dict[str, object]:
         return {
@@ -93,6 +97,7 @@ class Job:
             "instance_id": self.instance_id,
             "pid": self.pid,
             "error": self.error,
+            "release_error": self.release_error,
             "health": self.health,
             "worker_stderr_tail": list(self.stderr_tail[-20:]),
         }
@@ -103,6 +108,11 @@ class JobManager:
         self._pool = pool
         self._settings = settings
         self._jobs: dict[str, Job] = {}
+        # job_id -> the single release attempt task currently/last tracked.
+        # Concurrent POST /release calls for one job await the same task, so
+        # duplicate requests observe exactly the same success/timeout outcome
+        # as the first request. The entry is removed when the task settles.
+        self._release_tasks: dict[str, asyncio.Task[Job]] = {}
 
     # ------------------------------------------------------------ allocation
     async def allocate(self) -> Job:
@@ -273,26 +283,99 @@ class JobManager:
 
     # --------------------------------------------------------------- release
     async def release(self, job_id: str) -> Job:
+        """Release a job, coalescing concurrent duplicate requests.
+
+        Semantics:
+
+        * ``RELEASED`` is terminal and idempotent: the job is returned
+          immediately without touching the port pool. This stays correct even
+          after the port has been handed to a brand-new job — a late/duplicate
+          release for the *old* job must not interfere with the new tenant.
+        * While a release attempt is running (a live entry in
+          ``_release_tasks``), every caller awaits that one task and receives
+          the identical result: the released ``Job`` or the same exception
+          (e.g. :class:`PortRebindError`). Duplicate HTTP requests therefore
+          never wait on a second, differently-timed outcome.
+        * If the previous attempt settled with an error (typically a rebind
+          timeout), the task handle is gone and a new call starts a fresh
+          attempt: the process-stop step is a no-op for an already-reaped
+          worker and the rebind probe runs again with a full timeout, so CI
+          retries can confirm the release once the port is bindable.
+        """
         job = self._get(job_id)
-        if job.state in (JobState.RELEASING, JobState.RELEASED):
-            # Idempotent: a second call waits for the same outcome.
-            return await self.wait_for_state(
-                job_id, {JobState.RELEASED}, self._settings.release_timeout + 30
+
+        if job.state is JobState.RELEASED:
+            return job
+
+        task = self._release_tasks.get(job_id)
+        if task is not None and not task.done():
+            return await task
+
+        task = asyncio.create_task(self._run_release(job))
+        self._release_tasks[job_id] = task
+        task.add_done_callback(self._on_release_task_done)
+        return await task
+
+    def _on_release_task_done(self, task: asyncio.Task[Job]) -> None:
+        """Drop the settled task handle and consume its exception.
+
+        Consuming ``task.exception()`` prevents "Task exception was never
+        retrieved" noise when every HTTP waiter was cancelled (e.g. client
+        disconnect) while the release attempt kept running.
+        """
+        job_id = next(
+            (jid for jid, t in self._release_tasks.items() if t is task),
+            None,
+        )
+        if job_id is not None and self._release_tasks.get(job_id) is task:
+            self._release_tasks.pop(job_id, None)
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            print(
+                f"[manager] release attempt failed: {type(exc).__name__}: {exc}",
+                flush=True,
             )
 
+    async def _run_release(self, job: Job) -> Job:
+        """The actual release sequence, executed by exactly one task per attempt."""
         previous = job.state
-        job.state = JobState.RELEASING  # accepted immediately; guards READY
-        job.changed.set()
-        print(
-            f"[manager] release accepted for job {job.job_id} "
-            f"(was {previous.value}); late replies now rejected",
-            flush=True,
-        )
+        if job.state is not JobState.RELEASING:
+            job.state = JobState.RELEASING  # accepted immediately; guards READY
+            job.release_error = None
+            job.changed.set()
+            print(
+                f"[manager] release accepted for job {job.job_id} "
+                f"(was {previous.value}); late replies now rejected",
+                flush=True,
+            )
 
-        await self._cancel_supervision(job)
-        await self._stop_process(job)
-        await self._pool.rebind_and_return(job.port)
+        try:
+            await self._cancel_supervision(job)
+            await self._stop_process(job)
+            # This returns only after a fresh holder socket is bound and
+            # registered in the pool — i.e. the port is physically
+            # re-bindable AND re-held. The RELEASED transition below is the
+            # first release confirmation, so the ordering guarantee
+            # (old process exited -> service re-bound -> confirmed) holds.
+            await self._pool.rebind_and_return(job.port)
+        except BaseException as exc:
+            # The attempt failed (most commonly PortRebindError). Leave the
+            # job in RELEASING and the port out of the free list so it cannot
+            # be allocated; record the reason and wake long-pollers. The
+            # exception is delivered to every coalesced caller by the task.
+            job.release_error = f"{type(exc).__name__}: {exc}"
+            job.changed.set()
+            print(
+                f"[manager] release attempt for job {job.job_id} failed "
+                f"on port {job.port}: {job.release_error}; "
+                f"port stays leased until a retry succeeds",
+                flush=True,
+            )
+            raise
 
+        job.release_error = None
         job.state = JobState.RELEASED
         job.changed.set()
         print(
@@ -329,11 +412,15 @@ class JobManager:
     async def _cancel_supervision(self, job: Job) -> None:
         for attr in ("supervisor_task", "exit_task"):
             task = getattr(job, attr)
-            if task and not task.done():
+            if task is not None and not task.done():
                 task.cancel()
+            if task is not None:
                 try:
                     await task
-                except asyncio.CancelledError:
+                except (asyncio.CancelledError, Exception):
+                    # Cancellation is expected on the release path; a task
+                    # that already died with another error must not block
+                    # process stop / port rebind.
                     pass
             setattr(job, attr, None)
 

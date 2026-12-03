@@ -170,12 +170,34 @@ async def wait_job(
 
 @app.post("/jobs/{job_id}/release")
 async def release(job_id: str) -> dict[str, object]:
+    manager = _manager()
     try:
-        job = await _manager().release(job_id)
+        job = await manager.release(job_id)
     except JobNotFound as exc:
         raise HTTPException(status_code=404, detail=f"unknown job {job_id}") from exc
     except PortRebindError as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        # Rebind deadline exhausted: the old process is gone but the port
+        # could not be re-bound in time. The port stays leased (not
+        # allocatable); a later POST /release retries the rebind and confirms
+        # the release once the port is bindable again. All concurrent
+        # duplicate requests share this exact failure via task coalescing.
+        port = None
+        try:
+            port = manager.get(job_id).port
+        except JobNotFound:
+            pass
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "message": str(exc),
+                "job_id": job_id,
+                "port": port,
+                "retry": "call POST /jobs/{job_id}/release again once the port "
+                "is bindable; the failed attempt kept the port non-allocatable",
+            },
+        ) from exc
+    except asyncio.TimeoutError as exc:  # defensive: the coordinator owns deadlines
+        raise HTTPException(status_code=504, detail=f"release timed out: {exc}") from exc
     return job.public()
 
 

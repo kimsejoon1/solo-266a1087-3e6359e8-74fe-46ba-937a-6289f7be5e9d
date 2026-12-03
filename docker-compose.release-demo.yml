@@ -1,0 +1,19 @@
+# Demo-only override for scripts/release-timeout-demo.sh.
+#
+# Shrinks the release rebind deadline so the "release timeout -> duplicate
+# requests share the failure -> retry confirms release" walkthrough finishes
+# in a few seconds instead of the production 10s. Combine with the base file:
+#
+#   docker compose -f docker-compose.yml \
+#                  -f docker-compose.release-demo.yml up -d --build
+#
+# The port-blocking fault injection itself is driven by the demo script via
+# `docker compose exec allocator python -I /srv/app/port_blocker.py`.
+services:
+  allocator:
+    environment:
+      POLL_INTERVAL: "0.05"
+      HEALTH_TIMEOUT: "1.0"
+      STARTUP_TIMEOUT: "15"
+      RELEASE_TIMEOUT: "3"
+      RELEASE_SIGTERM_GRACE: "0.5"
